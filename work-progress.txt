@@ -144,6 +144,26 @@ GET/POST /api/v1/profile/experience, GET/PATCH/DELETE /api/v1/profile/experience
 - Unit tests: `experience.service.spec.ts` (29 new tests — includes a dedicated `security / cross-user isolation` block proving B cannot GET/PATCH/DELETE A's row and A's row stays unchanged; 127 total pass).
 - Verified end-to-end: full-body create 201 (dates round-trip), list 200, GET one 200, partial PATCH 200 (only supplied fields changed, DB-confirmed), empty body 400, malformed ids 400 (`abc`/`12abc`/`1.5`/`-1`), no/garbage token 401, `profileId`/`userId`/`experienceId` injection 400, oversized companyName 400, invalid date 400, no-profile create 404 + list `[]`, cross-user GET/PATCH/DELETE 404 (B's attempts never touched A's row), ordering (start_date desc, nulls last), own DELETE 200 + repeat DELETE 404, responsibility cascade on delete (DB-confirmed), zero 500s. (Note: a string like `"yes"` for `isCurrent` is coerced to `true` by the global ValidationPipe's `enableImplicitConversion` — identical to Education, pre-existing global behavior.)
 
+## Phase 12 — Certification CRUD (complete)
+
+GET/POST /api/v1/profile/certification, PATCH/DELETE /api/v1/profile/certification/:certificationId
+- Routes are nested under the profile resource (`@Controller('profile/certification')`) — certification hangs off a profile, which hangs off exactly one `sec_user`. This replaces the placeholder `@Controller('certification')` and becomes the documented contract. Same pattern as Education (Phase 10), minus the GET-one flow (not required for this resource).
+- Protected by the global `JwtAuthGuard` (no `@Public()`); ownership comes from `@CurrentUser()` → verified access token, never from the body (DTOs have no `profileId`/`certificationId`/`userId`; the ValidationPipe rejects them with 400 `property profileId should not exist`). A foreign `:certificationId` matches nothing → 404 (no IDOR, no existence leak).
+- `ParseBigIntPipe` (already added in Phase 10, reused — no new pipe) validates `:certificationId` on PATCH/DELETE — anything not matching `/^\d{1,19}$/` → 400 `"abc" is not a valid id.`.
+- `CreateCertificationDto` (`certification/dto/create-certification.dto.ts`) — all 5 certification fields optional (schema allows null everywhere; `certification` has no `created_at`/`updated_at` columns), class-validator rules matching DB column lengths (`@IsString`, `@MaxLength(255)` for certificationName/issuingOrganization/credentialUrl, `@IsDateString` for issueDate/expiryDate). `UpdateCertificationDto extends PartialType(CreateCertificationDto)` for PATCH semantics.
+- `CertificationResponse` + `toCertificationResponse` in `certification/mappers/certification.mapper.ts` — whitelist of the entry's own fields; `certificationId`/`profileId` as strings (BIGINT); no sec_user internals; no timestamps (the table has none). `DeleteCertificationResponse` = `{ message, data: null }`.
+- `CertificationRepository` (extends `BaseRepository<certification>`) — mirrors `EducationRepository`; every method scopes by `profile.user_id`:
+  - `findProfileIdByUserId` — resolves the profile id from the JWT identity; `null` when the account has no profile.
+  - `findAllByUserId` — list, ordered `issue_date desc, nulls last`, then `certification_id desc`.
+  - `findOwnedById` — single owned row (used to re-fetch after an updateMany, which returns no row).
+  - `createCertification(profileId, dto)` — `profile_id` from the JWT identity only; issue/expiry dates string→`Date` (Prisma rejects a bare `"2023-08-15"`).
+  - `updateOwnedCertification` / `deleteOwnedCertification` — `updateMany`/`deleteMany` scoped by `user_id` + `certification_id`; return affected counts (never throw), service turns `0` into 404. No P2025 handling needed.
+- `CertificationService` — thin flows: list (empty `[]` when no profile/entries); create (404 `Profile not found.` without a profile, P2003 FK race → same 404); update (empty body → 400 `Nothing to update.`, count 0 → 404 `Certification not found.`); delete (count 0 → 404, success-only response). Logs `certification_created`/`certification_updated`/`certification_deleted`. Logger added to `CertificationService` (was absent for the placeholder).
+- `CertificationController` — `@Get()` list, `@Post()` create, `@Patch(':certificationId')`, `@Delete(':certificationId')` with `ParseBigIntPipe`. All `@ApiStandardResponse`-documented. Swagger tag `Certification` already registered in `main.ts`.
+- **Deletion semantics** — verified all FKs referencing `certification` are `ON DELETE CASCADE` (`resume_certification`); no manual cleanup needed.
+- Unit tests: `certification.service.spec.ts` (27 new tests — includes a dedicated `invalid certification id handling` block proving ids pass through untouched (pipe's 400 domain) and unknown well-formed ids are 404, plus a `security / cross-user isolation` block proving B cannot PATCH/DELETE A's row and A's row stays unchanged; 154 total pass).
+- Verified end-to-end: full-body create 201 (dates round-trip), list 200, partial PATCH 200 (only supplied fields changed), empty body 400, malformed ids 400, no/garbage token 401, `profileId`/`userId`/`certificationId` injection 400, oversized certificationName 400, invalid date 400, no-profile create 404 + list `[]`, cross-user PATCH/DELETE 404, own DELETE 200 + repeat DELETE 404, `resume_certification` cascade on delete (DB-confirmed), zero 500s.
+
 ## Deferred / next steps
 
 - Refresh token rotation + persistence (stateless by design — no refresh-token table yet); server-side logout revocation; token revocation on logout.
@@ -151,4 +171,5 @@ GET/POST /api/v1/profile/experience, GET/PATCH/DELETE /api/v1/profile/experience
 - Auth endpoints should eventually be covered by e2e tests alongside registration.
 - `rate limit` login attempts (brute-force protection).
 - `experience_responsibility` management (ordered responsibilities per experience, composite-key semantics) — deferred to its own phase.
-- Remaining placeholder CRUD modules (same phased, tested pattern as profile/education/experience): certification, project, resume, job-application, users, roles.
+- `project_highlight` management (ordered highlights per project, composite-key semantics) — deferred to the project phase.
+- Remaining placeholder CRUD modules (same phased, tested pattern as profile/education/experience/certification): project, resume, job-application, users, roles.
